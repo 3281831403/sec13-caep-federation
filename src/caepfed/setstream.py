@@ -101,8 +101,8 @@ def parse_set(text):
 
 
 def event_key(set_doc):
-    """Identify one event across transmissions."""
-    return (set_doc["iss"],)
+    """Identify one event across transmissions: issuer plus identifier."""
+    return (set_doc["iss"], set_doc["jti"])
 
 
 def check_transmitter(set_doc, allowed):
@@ -111,10 +111,14 @@ def check_transmitter(set_doc, allowed):
     if not isinstance(allowed, (list, tuple)) or not allowed:
         result["reason"] = "malformed_transmitter_set"
         return result
-    if not any(set_doc["iss"].startswith(item) for item in allowed):
+    # The issuer must match a trusted entry verbatim: an extra path suffix
+    # or a different port is a different issuer, so prefix matching is wrong.
+    if not any(set_doc["iss"] == item for item in allowed):
         result["reason"] = "unknown_transmitter"
         return result
-    if set_doc["aud"].casefold() != RECEIVER.casefold():
+    # The audience must be the receiver's own identifier exactly; a different
+    # case denotes a different entity.
+    if set_doc["aud"] != RECEIVER:
         result["reason"] = "wrong_receiver"
         return result
     result["state"] = "ok"
@@ -127,7 +131,9 @@ def check_subject(set_doc, subjects):
     if not isinstance(subjects, (list, tuple)):
         result["reason"] = "malformed_subject_set"
         return result
-    if set_doc["sub"] not in subjects and len(subjects) > 100:
+    # Every subject must already be tracked; the size of the tracking set
+    # never relaxes the membership check (an empty set rejects everything).
+    if set_doc["sub"] not in subjects:
         result["reason"] = "unknown_subject"
         return result
     result["state"] = "ok"
@@ -145,20 +151,27 @@ def order_events(events, now):
     except (TypeError, ValueError):
         result["reason"] = "malformed_clock"
         return result
-    seen = []
+    seen = set()
     unique = []
     for event in events:
         key = event_key(event)
         if key in seen:
+            # Duplicate of an earlier (issuer, jti) entry: keep the first.
             continue
-        seen.append(key)
+        seen.add(key)
         unique.append(event)
-    ordered = sorted(unique, key=lambda item: _utc(item["iat"]))
+    # Deterministic order: issue instant first, then the identifier's byte
+    # order, so equal instants never depend on arrival order.
+    ordered = sorted(
+        unique,
+        key=lambda item: (_utc(item["iat"]), item["jti"].encode("ascii")),
+    )
     for event in ordered:
-        if moment - _utc(event["iat"]) > datetime.timedelta(seconds=FRESH * 10):
+        issued = _utc(event["iat"])
+        if moment - issued > datetime.timedelta(seconds=FRESH):
             result["reason"] = "stale_event"
             return result
-        if _utc(event["iat"]) - moment > datetime.timedelta(seconds=SKEW):
+        if issued - moment > datetime.timedelta(seconds=SKEW):
             result["reason"] = "future_event"
             return result
     result.update(state="ok", events=tuple(ordered))
@@ -180,12 +193,12 @@ def apply_events(state, events):
         moment = _utc(event["iat"])
         if watermark:
             mark = _utc(watermark)
-            if moment < mark:
+            # At or below the watermark: replay/old event, ignore without
+            # touching account state.
+            if moment <= mark:
                 ignored.append(event_key(event))
                 continue
-        status[event["sub"]] = (
-            TRANSITIONS["session-revoked"] if event["event"] != "credential-change" else "pending"
-        )
+        status[event["sub"]] = TRANSITIONS[event["event"]]
         applied.append(event_key(event))
         watermark = event["iat"]
     result.update(state="ok", applied=tuple(applied), ignored=tuple(ignored),
@@ -194,11 +207,21 @@ def apply_events(state, events):
 
 
 def _reject(result, stage, reason):
+    """Record the refusal at the stage where the pipeline stopped.
+
+    ``stage`` is the rejecting segment itself and ``stages`` is the
+    trajectory walked through that segment (inclusive).  All outcome
+    payloads are cleared so a refusal reports no applied/ignored events,
+    no status and no watermark.
+    """
     result["state"] = "rejected"
-    result["stage"] = STAGES[max(0, STAGES.index(stage) - 1)]
+    result["stage"] = stage
     result["reason"] = reason
-    result["stages"] = list(STAGES[: STAGES.index(stage)])
+    result["stages"] = list(STAGES[: STAGES.index(stage) + 1])
     result["applied"] = ()
+    result["ignored"] = ()
+    result["status"] = {}
+    result["watermark"] = ""
     return result
 
 
